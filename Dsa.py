@@ -7,6 +7,7 @@ import random
 import re
 import sys
 from typing import Any
+from urllib.parse import quote
 
 from bs4 import BeautifulSoup
 import requests
@@ -27,6 +28,10 @@ BASE_HEADERS = {
 }
 
 SLUG_PATTERN = re.compile(r"https://leetcode\.com/problems/([a-z0-9-]+)/?")
+PYTHON_BLOCK_RE = re.compile(
+    r"```(?:python3?|py)[^\n]*\n(.*?)```",
+    re.IGNORECASE | re.DOTALL,
+)
 
 
 @dataclass
@@ -38,6 +43,8 @@ class Problem:
     topics: list[str]
     starter_code: str = "# Write your solution here"
     frontend_id: str | None = None
+    reference_solution: str | None = None
+    solution_source: str | None = None
 
 
 def build_session() -> requests.Session:
@@ -81,7 +88,7 @@ def safe_json(res: requests.Response, source: str) -> Any:
 
 
 def load_seen_slugs(output_dir: Path) -> set[str]:
-    """Scan existing problem files so we never repeat a question."""
+    """Scan existing problem files to avoid repeating questions."""
     seen: set[str] = set()
     if not output_dir.exists():
         return seen
@@ -425,6 +432,136 @@ def fetch_problem(
 
 
 # ---------------------------------------------------------------------------
+# Reference Python Solution Fetchers
+# ---------------------------------------------------------------------------
+def fetch_solution_from_doocs(
+    session: requests.Session, problem: Problem
+) -> tuple[str, str] | None:
+    """Try doocs/leetcode raw GitHub repo (uses padded frontend ID + title)."""
+    if not problem.frontend_id or not problem.frontend_id.isdigit():
+        return None
+
+    num = int(problem.frontend_id)
+    start = (num // 100) * 100
+    bucket = f"{start:04d}-{start + 99:04d}"
+    folder = quote(f"{num:04d}.{problem.title.strip()}", safe=".")
+    path = f"solution/{bucket}/{folder}/Solution.py"
+    raw_url = f"https://raw.githubusercontent.com/doocs/leetcode/main/{path}"
+
+    res = session.get(raw_url, timeout=15)
+    body = res.text.strip()
+    if res.status_code == 200 and body and not body.lower().startswith("<!doctype html"):
+        blob_url = f"https://github.com/doocs/leetcode/blob/main/{path}"
+        return body, blob_url
+    return None
+
+
+def fetch_solution_from_kamyu104(
+    session: requests.Session, problem: Problem
+) -> tuple[str, str] | None:
+    """Try kamyu104/LeetCode-Solutions raw GitHub repo (uses titleSlug directly)."""
+    path = f"Python/{problem.slug}.py"
+    raw_url = f"https://raw.githubusercontent.com/kamyu104/LeetCode-Solutions/master/{path}"
+
+    res = session.get(raw_url, timeout=15)
+    body = res.text.strip()
+    if res.status_code == 200 and body and not body.lower().startswith("<!doctype html"):
+        blob_url = f"https://github.com/kamyu104/LeetCode-Solutions/blob/master/{path}"
+        return body, blob_url
+    return None
+
+
+def extract_best_python_block(markdown_text: str) -> str | None:
+    """Pick the most likely complete Python solution block from a forum post."""
+    blocks = [b.strip() for b in PYTHON_BLOCK_RE.findall(markdown_text) if b.strip()]
+    if not blocks:
+        return None
+
+    full_solutions = [b for b in blocks if "class Solution" in b or "def " in b]
+    candidates = full_solutions or blocks
+    return max(candidates, key=len)
+
+
+def fetch_solution_from_leetcode_discuss(
+    session: requests.Session, problem: Problem
+) -> tuple[str, str] | None:
+    """Fallback: top-voted Python 3 community solution via LeetCode GraphQL."""
+    list_payload = {
+        "query": """
+        query ugcArticleSolutionArticles($questionSlug: String!,$orderBy: ArticleOrderByEnum, $tagSlugs: [String!],$first: Int) {
+          ugcArticleSolutionArticles(
+            questionSlug: $questionSlug
+            orderBy: $orderBy
+            tagSlugs: $tagSlugs
+            first: $first
+          ) {
+            edges {
+              node {
+                topicId
+                title
+                slug
+              }
+            }
+          }
+        }
+        """,
+        "variables": {
+            "questionSlug": problem.slug,
+            "orderBy": "MOST_VOTES",
+            "tagSlugs": ["python3"],
+            "first": 3,
+        },
+    }
+    data = graphql_post(session, list_payload)
+    edges = (data.get("ugcArticleSolutionArticles") or {}).get("edges") or []
+
+    detail_query = """
+    query ugcArticleSolutionArticle($topicId: ID!) {
+      ugcArticleSolutionArticle(topicId: $topicId) {
+        content
+      }
+    }
+    """
+    for edge in edges:
+        node = (edge or {}).get("node") or {}
+        topic_id = node.get("topicId")
+        if not topic_id:
+            continue
+        detail = graphql_post(
+            session,
+            {"query": detail_query, "variables": {"topicId": str(topic_id)}},
+        )
+        content = (detail.get("ugcArticleSolutionArticle") or {}).get("content") or ""
+        code = extract_best_python_block(content)
+        if code:
+            post_slug = node.get("slug") or topic_id
+            link = f"https://leetcode.com/problems/{problem.slug}/solutions/{topic_id}/{post_slug}/"
+            return code, link
+
+    return None
+
+
+def fetch_reference_solution(
+    session: requests.Session, problem: Problem
+) -> tuple[str | None, str | None]:
+    """Try each solution source in order; return (None, None) if unavailable."""
+    fetchers = [
+        ("doocs/leetcode", fetch_solution_from_doocs),
+        ("kamyu104/LeetCode-Solutions", fetch_solution_from_kamyu104),
+        ("LeetCode Community Solutions", fetch_solution_from_leetcode_discuss),
+    ]
+    for name, fn in fetchers:
+        try:
+            result = fn(session, problem)
+            if result:
+                print(f"Fetched reference Python solution from {name}.")
+                return result
+        except Exception as exc:
+            print(f"[WARN] Solution source {name} failed: {exc}", file=sys.stderr)
+    return None, None
+
+
+# ---------------------------------------------------------------------------
 # HTML -> Clean Markdown & File Output
 # ---------------------------------------------------------------------------
 def html_to_markdown(html: str) -> str:
@@ -467,12 +604,29 @@ def render_markdown(problem: Problem, date_str: str) -> str:
     topics = ", ".join(problem.topics) if problem.topics else "Uncategorized"
     description = html_to_markdown(problem.content_html)
 
+    solution_section = ""
+    if problem.reference_solution:
+        fence = "````" if "```" in problem.reference_solution else "```"
+        source_line = (
+            f"\n*Source: [{problem.solution_source}]({problem.solution_source})*\n"
+            if problem.solution_source
+            else ""
+        )
+        solution_section = (
+            f"\n## Reference Solution (Python)\n\n"
+            f"<details>\n"
+            f"<summary>Click to reveal solution</summary>\n\n"
+            f"{fence}python\n{problem.reference_solution}\n{fence}\n"
+            f"{source_line}\n"
+            f"</details>\n"
+        )
+
     return (
         f"{heading}\n\n"
         f"- **Date:** {date_str}\n"
         f"- **Difficulty:** {problem.difficulty}\n"
         f"- **Topics:** {topics}\n"
-        f"- **Link:** https://leetcode.com/problems/{problem.slug}/\n\n"
+        f"- **Link:** [https://leetcode.com/problems/](https://leetcode.com/problems/){problem.slug}/\n\n"
         f"## Problem Statement\n\n"
         f"{description}\n\n"
         f"## My Solution\n\n"
@@ -480,6 +634,7 @@ def render_markdown(problem: Problem, date_str: str) -> str:
         f"## Complexity Analysis\n\n"
         f"- **Time Complexity:** O(?)\n"
         f"- **Space Complexity:** O(?)\n"
+        f"{solution_section}"
     )
 
 
@@ -529,9 +684,14 @@ def main() -> int:
         print(f"{output_file} already exists. Skipping.")
         return 0
 
+    problem.reference_solution, problem.solution_source = fetch_reference_solution(
+        session, problem
+    )
+
     markdown = render_markdown(problem, today)
     output_file.write_text(markdown, encoding="utf-8")
-    print(f"Saved [{problem.difficulty}] {problem.title} -> {output_file}")
+    status = "with reference solution" if problem.reference_solution else "without reference solution"
+    print(f"Saved [{problem.difficulty}] {problem.title} ({status}) -> {output_file}")
     return 0
 
 
